@@ -73,20 +73,49 @@ def build_backbone_vocab(size=12):
     return vocab
 
 
+def load_3di_records(fasta_path):
+    """
+    {protein_id => 3Di sequence} from a FASTA file, keyed by the first
+    whitespace-separated word of each header, so headers such as
+    ">A0A024RBG1 ALPHAFOLD MONOMER V2.0 PREDICTION ..." match embedding names.
+    """
+    from .fasta import parse_dict
+
+    records = {}
+    for header, seq in parse_dict(fasta_path).items():
+        name = header.split()[0] if header.strip() else header
+        if name in records and records[name] != seq:
+            logger.warning(f"Duplicate 3Di record {name} in {fasta_path}; keeping the first")
+            continue
+        records[name] = seq
+    return records
+
+
+_warned_length_mismatch = set()
+
+
 def get_foldseek_onehot(n0, size_n0, fold_record, fold_vocab):
     """
     fold_record is just a dictionary {ensembl_gene_name => foldseek_sequence}
+
+    Proteins without a record, or whose record length differs from the
+    embedding length (e.g. a different isoform or a truncated embedding),
+    get an all-zero encoding.
     """
-    if n0 in fold_record:
-        fold_seq = fold_record[n0]
-        assert size_n0 == len(fold_seq)
-        foldseek_enc = torch.zeros(size_n0, len(fold_vocab), dtype=torch.float32)
-        for i, a in enumerate(fold_seq):
-            assert a in fold_vocab
-            foldseek_enc[i, fold_vocab[a]] = 1
-        return foldseek_enc
-    else:
+    fold_seq = fold_record.get(n0)
+    if fold_seq is not None and len(fold_seq) != size_n0:
+        if n0 not in _warned_length_mismatch:
+            _warned_length_mismatch.add(n0)
+            logger.warning(
+                f"3Di length {len(fold_seq)} != embedding length {size_n0} for {n0}; "
+                "using a zero 3Di encoding"
+            )
+        fold_seq = None
+    if fold_seq is None:
         return torch.zeros(size_n0, len(fold_vocab), dtype=torch.float32)
+    assert all(a in fold_vocab for a in fold_seq)
+    index = torch.tensor([fold_vocab[a] for a in fold_seq], dtype=torch.long)
+    return torch.nn.functional.one_hot(index, len(fold_vocab)).float()
 
 
 def get_3di_sequences(pdb_files: list[str]):
