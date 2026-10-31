@@ -148,6 +148,23 @@ def plot_eval_predictions(labels, predictions, path="figure"):
     plt.close()
 
 
+def best_accuracy_threshold(labels: np.ndarray, probs: np.ndarray) -> tuple[float, float]:
+    """Threshold t maximizing accuracy of (probs >= t); scans every distinct probability."""
+    order = np.argsort(-probs, kind="stable")
+    p_sorted = probs[order]
+    y_sorted = labels[order].astype(int)
+    n_neg = int((y_sorted == 0).sum())
+    # Predicting the top k as positive: correct = TP_k + (negatives not in the top k)
+    tp = np.concatenate([[0], np.cumsum(y_sorted)])
+    fp = np.arange(len(y_sorted) + 1) - tp
+    correct = tp + (n_neg - fp)
+    # Only cut between distinct probabilities so ties stay on the same side
+    valid = np.concatenate([[True], p_sorted[:-1] != p_sorted[1:], [True]])
+    k = int(np.argmax(np.where(valid, correct, -1)))
+    threshold = float(p_sorted[k - 1]) if k > 0 else float(np.nextafter(p_sorted[0], np.inf))
+    return threshold, float(correct[k] / len(y_sorted))
+
+
 def log_eval_metrics(
     labels: np.ndarray,
     logits: np.ndarray,
@@ -170,6 +187,7 @@ def log_eval_metrics(
 
     if n == 0:
         aupr = auroc = acc = prec = rec = f1 = mse = float("nan")
+        best_t = best_acc = best_prec = best_rec = best_f1 = float("nan")
     else:
         y_true_int = labels.astype(int)
         y_pred = (p_prob >= threshold).astype(int)
@@ -180,6 +198,12 @@ def log_eval_metrics(
         rec = float(recall_score(y_true_int, y_pred, zero_division=0))
         f1 = float(f1_score(y_true_int, y_pred, zero_division=0))
         mse = float(mean_squared_error(y_true_int, p_prob))
+        # Chosen on this split itself, so it is an upper bound on accuracy, not a held-out estimate
+        best_t, best_acc = best_accuracy_threshold(y_true_int, p_prob)
+        best_pred = (p_prob >= best_t).astype(int)
+        best_prec = float(precision_score(y_true_int, best_pred, zero_division=0))
+        best_rec = float(recall_score(y_true_int, best_pred, zero_division=0))
+        best_f1 = float(f1_score(y_true_int, best_pred, zero_division=0))
 
     with open(out_path_prefix + "_metrics.txt", "w+") as f:
         inference_text = (
@@ -197,7 +221,12 @@ def log_eval_metrics(
             f"[{split_name}] mse: {mse:.6f}\n"
             f"[{split_name}] precision: {prec:.6f}\n"
             f"[{split_name}] recall: {rec:.6f}\n"
-            f"[{split_name}] f1: {f1:.6f}"
+            f"[{split_name}] f1: {f1:.6f}\n"
+            f"[{split_name}] best_threshold: {best_t:.6f}\n"
+            f"[{split_name}] best_threshold_accuracy: {best_acc:.6f}\n"
+            f"[{split_name}] best_threshold_precision: {best_prec:.6f}\n"
+            f"[{split_name}] best_threshold_recall: {best_rec:.6f}\n"
+            f"[{split_name}] best_threshold_f1: {best_f1:.6f}"
             f"{inference_text}",
             file=f,
         )
@@ -212,6 +241,9 @@ def log_eval_metrics(
             "test/f1": f1,
             "test/aupr": aupr,
             "test/auroc": auroc,
+            "test/best_threshold": best_t,
+            "test/best_threshold_accuracy": best_acc,
+            "test/best_threshold_f1": best_f1,
         }
         if inference_seconds is not None:
             payload["test/inference_seconds"] = inference_seconds
