@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from .residue_position import add_residue_position
+from .map_patch_mask import FILL_MODES, keep_topk_patches
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -334,6 +335,9 @@ class InterfaceLatentClassifier(nn.Module):
         attention_temperature: float = 0.5,
         latent_dim: int = 64,
         map_token_grid: int = 4,
+        map_keep_topk: int = 0,
+        map_patch_grid: int = 16,
+        map_patch_fill: str = "zero",
         positive_hard_topk: int | None = None,
         negative_hard_topk: int | None = None,
         residue_position_encoding: str = "none",
@@ -385,6 +389,20 @@ class InterfaceLatentClassifier(nn.Module):
         self.residue_position_encoding = residue_position_encoding
         self.attention_temperature = float(attention_temperature)
         self.map_token_grid = int(map_token_grid)
+        # Keep-top-k patch bottleneck on the FULL-RESOLUTION map; 0 = off and
+        # bit-identical to every run before it. See dscript/models/map_patch_mask.py
+        # for why patches are blocks of the full map rather than map tokens:
+        # this head pools the map to map_token_grid**2 = 16 tokens by default,
+        # so a token-level "keep 10" would retain 62% and bottleneck nothing.
+        if int(map_keep_topk) < 0:
+            raise ValueError("map_keep_topk must be non-negative (0 disables it)")
+        if int(map_patch_grid) < 1:
+            raise ValueError("map_patch_grid must be positive")
+        if map_patch_fill not in FILL_MODES:
+            raise ValueError(f"map_patch_fill must be one of {FILL_MODES}")
+        self.map_keep_topk = int(map_keep_topk)
+        self.map_patch_grid = int(map_patch_grid)
+        self.map_patch_fill = str(map_patch_fill)
         # Retained as configuration metadata for checkpoint/run compatibility.
         # The joint residual head keeps its hidden representation at d_model
         # instead of forcing prediction through the former 64-D bottleneck.
@@ -545,6 +563,17 @@ class InterfaceLatentClassifier(nn.Module):
                 batch_size, self.map_token_grid**2, self.d_model
             )
         else:
+            # Applied BEFORE the pooling, so the bottleneck is a property of the
+            # map and not of the token grid. getattr defaults keep a whole-model
+            # pickle written before this knob existed loadable, as with
+            # mask_scope / mask_eval / pool_topk.
+            if getattr(self, "map_keep_topk", 0) > 0:
+                map_features = keep_topk_patches(
+                    map_features,
+                    getattr(self, "map_patch_grid", 16),
+                    self.map_keep_topk,
+                    getattr(self, "map_patch_fill", "zero"),
+                )
             pooled_map = F.adaptive_avg_pool2d(
                 map_features, (self.map_token_grid, self.map_token_grid)
             )
@@ -552,6 +581,35 @@ class InterfaceLatentClassifier(nn.Module):
 
         map_tokens = map_tokens + self.map_position + self.token_type[:, 1:2]
 
+        interface, negative_interface = self._interface_tokens(sequence0, sequence1)
+
+        # Add token types and route the configured interface bank(s).
+        interface = interface + self.token_type[:, 2:3]
+        negative_interface = negative_interface + self.token_type[:, 2:3]
+
+        if self.transformer_interface_mode in {"positive", "positive_both_head"}:
+            transformer_interfaces = interface
+        elif self.transformer_interface_mode in {
+            "negative",
+            "negative_both_head",
+        }:
+            transformer_interfaces = negative_interface
+        else:
+            transformer_interfaces = torch.cat(
+                (interface, negative_interface), dim=1
+            )
+        return self._finish_classification(
+            original, original_feature, map_tokens, interface,
+            negative_interface, transformer_interfaces,
+        )
+
+    def _interface_tokens(self, sequence0: torch.Tensor, sequence1: torch.Tensor):
+        """Return the positive and negative pair tokens, each [B, K, d_model].
+
+        Subclasses override this to change how residues become pair tokens;
+        must also set ``last_interface_attention`` and
+        ``last_negative_interface_attention`` to ([B,K,N], [B,K,M]) pairs.
+        """
         # Project residues, then summarize them with positive and negative
         # learned query banks.
         values0 = self._project_residues(sequence0)
@@ -593,23 +651,12 @@ class InterfaceLatentClassifier(nn.Module):
             negative_attention0,
             negative_attention1,
         )
+        return interface, negative_interface
 
-        # Add token types and route the configured interface bank(s).
-        interface = interface + self.token_type[:, 2:3]
-        negative_interface = negative_interface + self.token_type[:, 2:3]
-
-        if self.transformer_interface_mode in {"positive", "positive_both_head"}:
-            transformer_interfaces = interface
-        elif self.transformer_interface_mode in {
-            "negative",
-            "negative_both_head",
-        }:
-            transformer_interfaces = negative_interface
-        else:
-            transformer_interfaces = torch.cat(
-                (interface, negative_interface), dim=1
-            )
-
+    def _finish_classification(
+        self, original, original_feature, map_tokens, interface,
+        negative_interface, transformer_interfaces,
+    ):
         # Jointly contextualize the routed tokens with self-attention.
         tokens = torch.cat((original, map_tokens, transformer_interfaces), dim=1)
         encoded = self.transformer(tokens)
@@ -694,6 +741,8 @@ class InterfaceLatentClassifier(nn.Module):
 
 
 class ModelInteraction(nn.Module):
+    classifier_cls = InterfaceLatentClassifier
+
     def __init__(
         self,
         *args,
@@ -714,6 +763,9 @@ class ModelInteraction(nn.Module):
         interface_attention_temperature: float = 0.5,
         interface_latent_dim: int = 64,
         interface_map_token_grid: int = 4,
+        interface_map_keep_topk: int = 0,
+        interface_map_patch_grid: int = 16,
+        interface_map_patch_fill: str = "zero",
         **kwargs,
     ):
         dropout = float(args[3] if len(args) > 3 else kwargs.get("dropout", 0.2))
@@ -745,7 +797,8 @@ class ModelInteraction(nn.Module):
         })
         if interface_transformer_dropout is None:
             interface_transformer_dropout = dropout
-        self.clf = InterfaceLatentClassifier(
+        # Subclasses may swap the classifier class and add constructor kwargs.
+        self.clf = self.classifier_cls(
             self.clf,
             sequence_dim=2 * self.seq_bilstm.hidden_size,
             d_model=interface_d_model,
@@ -762,6 +815,10 @@ class ModelInteraction(nn.Module):
             attention_temperature=interface_attention_temperature,
             latent_dim=interface_latent_dim,
             map_token_grid=interface_map_token_grid,
+            map_keep_topk=interface_map_keep_topk,
+            map_patch_grid=interface_map_patch_grid,
+            map_patch_fill=interface_map_patch_fill,
+            **getattr(self, "_extra_classifier_kwargs", {}),
         )
         self._interface_diversity_terms = []
         self._interface_separation_terms = []
@@ -775,7 +832,7 @@ class ModelInteraction(nn.Module):
         else:
             raise TypeError("expected InteractionInputs or z0 and z1")
 
-        C, g_add, g_mul, int_abs, int_sub, sequence0, sequence1 = self.cpred(
+        C, g_add, g_mul, int_abs, sequence0, sequence1 = self.cpred(
             inputs, return_sequence_embeddings=True
         )
         if self.training and not hasattr(self, "_printed_batch_B"):
@@ -1207,11 +1264,14 @@ class ModelInteraction(nn.Module):
         int_add = p0 + p1  # [B,d]
         int_mul = p0 * p1  # [B,d]
         int_abs = (p0 - p1).abs()  # [B,d]
-        int_sub = p0 - p1  # [B,d]
+        # int_sub = p0 - p1  # [B,d]
+        # Unused: the global pair feature keeps only the three symmetric terms
+        # (sum, product, absolute difference), so the signed difference is never
+        # concatenated. Computing it changed nothing in the forward pass.
 
         # print("int0, int1 shape:", int0.shape, int1.shape)
         ### added return int0, int1
-        outputs = (C, int_add, int_mul, int_abs, int_sub)
+        outputs = (C, int_add, int_mul, int_abs)
         if return_sequence_embeddings:
             return (*outputs, x0, x1)
         return outputs
